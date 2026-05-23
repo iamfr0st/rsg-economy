@@ -1,21 +1,9 @@
--- sv_business.lua
-
---======================================================================
--- rsg-economy / server/sv_business.lua
--- Business registration + VAT-aware helper exports
---======================================================================
-
 local RSGCore = exports['rsg-core']:GetCoreObject()
-lib.locale()
 
-local function normRegion(s)
-    s = tostring(s or ''):lower()
-    s = s:gsub('[%s%-]+', '_')
-    s = s:gsub('^_+', ''):gsub('_+$', '')
-    return s
+local function normRegion(value)
+    return RSGEcon.NormalizeName(value)
 end
 
--- HARDENED: use economy auth helper (which itself falls back)
 local function getHereRegionAlias(src)
     local ok, alias = pcall(function()
         return exports['rsg-economy']:GetPlayerRegionAlias(src)
@@ -26,198 +14,368 @@ local function getHereRegionAlias(src)
     return nil
 end
 
--- internal helpers
-local function getBusinessRow(citizenid, region_name)
-    region_name = normRegion(region_name)
-    local row = MySQL.single.await(
-        'SELECT * FROM economy_businesses WHERE citizenid = ? AND region_name = ? LIMIT 1',
-        { citizenid, region_name }
-    )
-    return row
+local function getBusinessRow(citizenid, regionName)
+    return RSGEcon.ResolveBusiness(citizenid, regionName)
 end
 
-local function upsertBusiness(citizenid, region_name, name, license_type, vat)
-    region_name  = normRegion(region_name)
-    license_type = tostring(license_type or 'general')
-    vat          = vat and 1 or 0
-
-    MySQL.insert.await([[
-        INSERT INTO economy_businesses (citizenid, region_name, business_name, license_type, vat_registered)
-        VALUES (?, ?, ?, ?, ?)
-        ON DUPLICATE KEY UPDATE
-            business_name = VALUES(business_name),
-            license_type  = VALUES(license_type),
-            vat_registered = VALUES(vat_registered),
-            updated_at    = CURRENT_TIMESTAMP
-    ]], { citizenid, region_name, name, license_type, vat })
+local function upsertBusiness(citizenid, regionName, name, licenseType, vat)
+    return RSGEcon.SetBusiness(citizenid, {
+        citizenid = citizenid,
+        region_name = regionName,
+        business_name = name,
+        license_type = licenseType,
+        vat_registered = vat,
+        business_id = ('biz_%s_%s'):format(normRegion(regionName), citizenid),
+    })
 end
 
-local function clearBusiness(citizenid, region_name)
-    region_name = normRegion(region_name)
-    MySQL.update.await(
-        'DELETE FROM economy_businesses WHERE citizenid = ? AND region_name = ?',
-        { citizenid, region_name }
-    )
+local function clearBusiness(citizenid, regionName)
+    return RSGEcon.DeleteBusiness(citizenid, regionName)
 end
 
---======================================================================
--- COMMANDS
---======================================================================
+local function getMoneyType()
+    return (Config and Config.Business and Config.Business.PermitMoneyType) or 'cash'
+end
 
--- /registerbiz [region|here] [licenseType] [business name...]
-RSGCore.Commands.Add('registerbiz', locale('registerbiz_command_description') or 'Register / update a business in this region', {
-    { name = locale('region') or 'region',      help = locale('region_label') or 'region name or "here"' },
-    { name = locale('license_label') or 'licenseType', help = locale('license_desc') or 'type (e.g. shop, market, etc)' },
-    { name = locale('name') or 'name',        help = locale('name_desc') or 'business name (rest of args)' },
-}, true, function(source, args)
-    local src         = source
-    local regionArg   = args[1]
-    local licenseType = tostring(args[2] or 'general')
-    local businessName
+local function getResidencyDocName()
+    return (Config and Config.ResidencyTax and Config.ResidencyTax.DocItem) or 'residency_document'
+end
 
-    if #args >= 3 then
-        businessName = table.concat(args, ' ', 3)
-    else
-        TriggerClientEvent('ox_lib:notify', src, {
-            title = locale('economy') or 'Economy',
-            description = locale('registerbiz_command_usage') or 'Usage: /registerbiz [region|here] [licenseType] [business name]',
-            type = 'error'
-        })
-        return
+local function getPermitItemName()
+    return (Config and Config.Business and Config.Business.PermitItem) or 'business_permit'
+end
+
+local function normalizeRegion(regionName)
+    return RSGEcon.NormalizeName(regionName)
+end
+
+local function getMatchingResidencyDocument(src, citizenid, regionName)
+    local documents = exports['rsg-inventory']:GetItemsByName(src, getResidencyDocName()) or {}
+    local normalizedRegion = normalizeRegion(regionName)
+
+    for _, document in ipairs(documents) do
+        local info = document and (document.info or document.metadata) or {}
+        local docCitizenId = tostring(info.citizenid or '')
+        local docRegion = normalizeRegion(info.region_alias or info.region_name)
+
+        if docCitizenId == citizenid and docRegion == normalizedRegion then
+            return document, info
+        end
+    end
+
+    return nil, nil
+end
+
+local function getMatchingBusinessPermit(src, filters)
+    filters = filters or {}
+    local permits = exports['rsg-inventory']:GetItemsByName(src, getPermitItemName()) or {}
+    local expectedBusinessId = tostring(filters.business_id or '')
+    local expectedMarketId = tostring(filters.market_id or '')
+    local expectedCitizenId = tostring(filters.citizenid or '')
+    local expectedLicenseType = tostring(filters.license_type or '')
+    local expectedRegion = normalizeRegion(filters.region_name)
+
+    for _, permit in ipairs(permits) do
+        local info = permit and (permit.info or permit.metadata) or {}
+        local permitBusinessId = tostring(info.business_id or '')
+        local permitMarketId = tostring(info.market_id or '')
+        local permitCitizenId = tostring(info.citizenid or '')
+        local permitLicenseType = tostring(info.license_type or '')
+        local permitRegion = normalizeRegion(info.region_alias or info.region_name)
+
+        if (expectedBusinessId == '' or permitBusinessId == expectedBusinessId)
+            and (expectedMarketId == '' or permitMarketId == expectedMarketId)
+            and (expectedCitizenId == '' or permitCitizenId == expectedCitizenId)
+            and (expectedLicenseType == '' or permitLicenseType == expectedLicenseType)
+            and (expectedRegion == '' or permitRegion == expectedRegion) then
+            return permit, info
+        end
+    end
+
+    return nil, nil
+end
+
+local function ensurePermitItem(src, metadata)
+    local existing = getMatchingBusinessPermit(src, metadata)
+    if existing then
+        return true
+    end
+
+    local ok, result = pcall(function()
+        return exports['rsg-inventory']:AddItem(src, getPermitItemName(), 1, false, metadata, 'Business permit')
+    end)
+
+    if ok and result then
+        return true
+    end
+
+    ok, result = pcall(function()
+        return exports['rsg-inventory']:AddItem(src, getPermitItemName(), 1, metadata)
+    end)
+
+    return ok and result or false
+end
+
+local function registerBusinessPermit(data)
+    data = data or {}
+
+    local src = tonumber(data.source or data.src or 0) or 0
+    local regionName = normalizeRegion(data.region_name)
+    local marketId = tostring(data.market_id or '')
+    local businessName = tostring(data.business_name or 'Market Stall')
+    local licenseType = tostring(data.license_type or 'market_stall')
+    local fee = tonumber(data.fee or 200) or 200
+    local metadata = type(data.metadata) == 'table' and data.metadata or {}
+
+    if src <= 0 or regionName == '' or marketId == '' then
+        return { ok = false, code = 'invalid_request', message = 'Missing permit registration details.' }
     end
 
     local Player = RSGCore.Functions.GetPlayer(src)
-    if not Player then return end
-
-    -- Resolve region
-    local regionName = regionArg
-    if regionArg == 'here' or not regionArg or regionArg == '' then
-        regionName = getHereRegionAlias(src)
-        if not regionName then
-            TriggerClientEvent('ox_lib:notify', src, {
-                title = locale('economy') or 'Economy',
-                description = locale('unable_to_detect_region') or 'Unable to determine your current region.',
-                type = 'error'
-            })
-            return
-        end
+    if not Player then
+        return { ok = false, code = 'player_not_found', message = 'Player not found.' }
     end
 
-    -- Permission via economy _auth
-    local okAuth = false
-    local ok, res = pcall(function()
-        return exports['rsg-economy']:CanActOnRegion(src, regionName, 'command.registerbiz')
-    end)
-    if ok and res then okAuth = true end
+    local citizenid = Player.PlayerData.citizenid
+    if not exports['rsg-economy']:IsPlayerResidentOfRegion(src, regionName) then
+        return { ok = false, code = 'not_resident', message = 'You must be a resident of this region to register a market business.' }
+    end
 
-    if not okAuth then
-        TriggerClientEvent('ox_lib:notify', src, {
-            title = locale('economy') or 'Economy',
-            description = locale('not_allowed_manage_businesses') or 'You are not allowed to manage businesses for this region.',
-            type = 'error'
-        })
+    local residencyDocument = getMatchingResidencyDocument(src, citizenid, regionName)
+    if not residencyDocument then
+        return { ok = false, code = 'missing_residency_document', message = 'You need a residency document that matches the stall region.' }
+    end
+
+    local businessId = tostring(data.business_id or ('biz_market_' .. marketId))
+    local existingBusiness = RSGEcon.ResolveBusiness(citizenid, regionName)
+    if existingBusiness and tostring(existingBusiness.business_id or '') ~= businessId then
+        return {
+            ok = false,
+            code = 'business_already_registered',
+            message = 'You already have another registered business in this region.',
+        }
+    end
+
+    local existingPermit = getMatchingBusinessPermit(src, {
+        business_id = businessId,
+        market_id = marketId,
+        citizenid = citizenid,
+        region_name = regionName,
+        license_type = licenseType,
+    })
+
+    if existingPermit then
+        local business = RSGEcon.ResolveBusiness(businessId, regionName) or RSGEcon.ResolveBusiness(citizenid, regionName)
+        return {
+            ok = true,
+            code = 'already_registered',
+            message = 'You already have a valid business permit for this market stall.',
+            business = business,
+        }
+    end
+
+    local moneyType = tostring(data.money_type or getMoneyType())
+    local balance = tonumber(Player.PlayerData.money[moneyType] or 0) or 0
+    if balance < fee then
+        return { ok = false, code = 'insufficient_funds', message = ('You need $%d in %s to register this business permit.'):format(fee, moneyType) }
+    end
+
+    local business = RSGEcon.SetBusiness(businessId, {
+        business_id = businessId,
+        citizenid = citizenid,
+        region_name = regionName,
+        business_name = businessName,
+        license_type = licenseType,
+        vat_registered = true,
+        status = 'active',
+        metadata = metadata,
+    })
+
+    if not business then
+        return { ok = false, code = 'business_register_failed', message = 'Unable to register the business permit right now.' }
+    end
+
+    Player.Functions.RemoveMoney(moneyType, fee, ('business permit: %s'):format(businessId))
+
+    local permitMetadata = {
+        citizenid = citizenid,
+        business_id = business.business_id or businessId,
+        business_name = business.business_name or businessName,
+        license_type = licenseType,
+        market_id = marketId,
+        region_name = regionName,
+        region_alias = regionName,
+        issued_at = os.date('%Y-%m-%d %H:%M:%S'),
+        fee_paid = fee,
+    }
+
+    if metadata.owner_name then
+        permitMetadata.owner_name = metadata.owner_name
+    end
+
+    if not ensurePermitItem(src, permitMetadata) then
+        Player.Functions.AddMoney(moneyType, fee, ('business permit refund: %s'):format(businessId))
+        RSGEcon.DeleteBusiness(businessId, regionName)
+        return { ok = false, code = 'permit_item_failed', message = 'Business was registered but the permit item could not be issued.' }
+    end
+
+    return {
+        ok = true,
+        code = 'registered',
+        message = ('Registered %s in %s for $%d.'):format(businessName, regionName, fee),
+        business = business,
+        permit = permitMetadata,
+    }
+end
+
+local function playerHasBusinessPermit(src, filters)
+    filters = filters or {}
+
+    local Player = RSGCore.Functions.GetPlayer(src)
+    if not Player then
+        return false, { code = 'player_not_found', message = 'Player not found.' }
+    end
+
+    filters.citizenid = filters.citizenid or Player.PlayerData.citizenid
+
+    local permit, info = getMatchingBusinessPermit(src, filters)
+    if not permit then
+        return false, { code = 'missing_permit', message = 'You need the matching business permit to access this stall store.' }
+    end
+
+    local businessId = tostring(filters.business_id or info.business_id or '')
+    local regionName = filters.region_name or info.region_name or info.region_alias
+    local business = businessId ~= '' and RSGEcon.ResolveBusiness(businessId, regionName) or nil
+
+    if not business then
+        return false, { code = 'business_not_found', message = 'The linked business registration could not be found.' }
+    end
+
+    if normalizeRegion(business.region_name) ~= normalizeRegion(regionName) then
+        return false, { code = 'business_region_mismatch', message = 'The business permit region does not match this market stall.' }
+    end
+
+    if tostring(business.citizenid or '') ~= tostring(filters.citizenid or '') then
+        return false, { code = 'business_owner_mismatch', message = 'This business permit belongs to a different owner.' }
+    end
+
+    if tostring(filters.license_type or '') ~= '' and tostring(business.license_type or '') ~= tostring(filters.license_type or '') then
+        return false, { code = 'business_type_mismatch', message = 'This permit is not valid for market stall access.' }
+    end
+
+    return true, {
+        business = business,
+        permit = info,
+        code = 'ok',
+    }
+end
+
+RSGCore.Commands.Add('registerbiz', 'Register / update a business in this region', {
+    { name = 'region', help = 'region name or "here"' },
+    { name = 'licenseType', help = 'type (e.g. shop, market, etc)' },
+    { name = 'name', help = 'business name (rest of args)' },
+}, true, function(source, args)
+    local src = source
+    local regionArg = args[1]
+    local licenseType = tostring(args[2] or 'general')
+    local businessName = #args >= 3 and table.concat(args, ' ', 3) or nil
+
+    if not businessName then
+        return RSGEcon.Notify(src, 'Economy', 'Usage: /registerbiz [region|here] [licenseType] [business name]', 'error')
+    end
+
+    local player = RSGCore.Functions.GetPlayer(src)
+    if not player then
         return
     end
 
-    upsertBusiness(
-        Player.PlayerData.citizenid,
-        regionName,
-        businessName,
-        licenseType,
-        true
-    )
+    local regionName = regionArg
+    if regionArg == 'here' or not regionArg or regionArg == '' then
+        regionName = getHereRegionAlias(src)
+        if not regionName then
+            return RSGEcon.Notify(src, 'Economy', 'Unable to determine your current region.', 'error')
+        end
+    end
 
-    TriggerClientEvent('ox_lib:notify', src, {
-        title = locale('economy') or 'Economy',
-        description = (locale('registered_business') or 'Registered business "%s" in %s.'):format(businessName, normRegion(regionName)),
-        type = 'success'
-    })
+    if not exports['rsg-economy']:CanActOnRegion(src, regionName, 'command.registerbiz') then
+        return RSGEcon.Notify(src, 'Economy', 'You are not allowed to manage businesses for this region.', 'error')
+    end
+
+    upsertBusiness(player.PlayerData.citizenid, regionName, businessName, licenseType, true)
+    RSGEcon.Notify(src, 'Economy', ('Registered business "%s" in %s.'):format(businessName, normRegion(regionName)), 'success')
 end, 'user')
 
--- /unregisterbiz [region|here]
-RSGCore.Commands.Add('unregisterbiz', locale('unregisterbiz_command_description') or 'Clear your business registration in this region', {
-    { name = locale('region') or 'region', help = locale('region_label') or 'region name or "here"' },
+RSGCore.Commands.Add('unregisterbiz', 'Clear your business registration in this region', {
+    { name = 'region', help = 'region name or "here"' },
 }, false, function(source, args)
-    local src       = source
+    local src = source
     local regionArg = args[1]
-    local Player    = RSGCore.Functions.GetPlayer(src)
-    if not Player then return end
+    local player = RSGCore.Functions.GetPlayer(src)
+    if not player then
+        return
+    end
 
     local regionName = regionArg
     if regionArg == 'here' or not regionArg or regionArg == '' then
         regionName = getHereRegionAlias(src)
         if not regionName then
-            TriggerClientEvent('ox_lib:notify', src, {
-                title = locale('economy') or 'Economy',
-                description = locale('unable_to_detect_region') or 'Unable to determine your current region.',
-                type = 'error'
-            })
-            return
+            return RSGEcon.Notify(src, 'Economy', 'Unable to determine your current region.', 'error')
         end
     end
 
-    clearBusiness(Player.PlayerData.citizenid, regionName)
-
-    TriggerClientEvent('ox_lib:notify', src, {
-        title = locale('economy') or 'Economy',
-        description = (locale('cleared_business_registration') or 'Cleared your business registration in %s.'):format(normRegion(regionName)),
-        type = 'success'
-    })
+    clearBusiness(player.PlayerData.citizenid, regionName)
+    RSGEcon.Notify(src, 'Economy', ('Cleared your business registration in %s.'):format(normRegion(regionName)), 'success')
 end, 'user')
 
--- /bizinfo [region|here]
-RSGCore.Commands.Add('bizinfo', locale('bizinfo_command_description') or 'Show your business info in this region', {
-    { name = locale('region') or 'region', help = locale('region_label') or 'region name or "here"' },
+RSGCore.Commands.Add('bizinfo', 'Show your business info in this region', {
+    { name = 'region', help = 'region name or "here"' },
 }, false, function(source, args)
-    local src       = source
+    local src = source
     local regionArg = args[1]
-    local Player    = RSGCore.Functions.GetPlayer(src)
-    if not Player then return end
+    local player = RSGCore.Functions.GetPlayer(src)
+    if not player then
+        return
+    end
 
     local regionName = regionArg
     if regionArg == 'here' or not regionArg or regionArg == '' then
         regionName = getHereRegionAlias(src)
         if not regionName then
-            TriggerClientEvent('ox_lib:notify', src, {
-                title = locale('economy') or 'Economy',
-                description = locale('unable_to_detect_region') or 'Unable to determine your current region.',
-                type = 'error'
-            })
-            return
+            return RSGEcon.Notify(src, 'Economy', 'Unable to determine your current region.', 'error')
         end
     end
 
-    local row = getBusinessRow(Player.PlayerData.citizenid, regionName)
+    local row = getBusinessRow(player.PlayerData.citizenid, regionName)
     if not row then
-        TriggerClientEvent('ox_lib:notify', src, {
-            title = locale('economy') or 'Economy',
-            description = locale('no_business_registered') or 'No business registered in this region.',
-            type = 'inform'
-        })
-        return
+        return RSGEcon.Notify(src, 'Economy', 'No business registered in this region.', 'inform')
     end
 
-    TriggerClientEvent('ox_lib:notify', src, {
-        title = locale('business_info') or 'Business Info',
-        description = (locale('info_description') or 'Name: %s\nType: %s\nVAT: %s'):format(
-            row.business_name,
-            row.license_type,
-            row.vat_registered == 1 and 'Registered' or 'No'
-        ),
-        type = 'inform',
-        duration = 8000
-    })
+    local account = RSGEcon.GetBusinessAccount(row.id)
+    RSGEcon.Notify(src, 'Business Info', ('Name: %s\nType: %s\nVAT: %s\nBalance: $%.2f'):format(
+        row.business_name,
+        row.license_type,
+        row.vat_registered == 1 and 'Registered' or 'No',
+        tonumber(account and account.balance or 0) or 0
+    ), 'inform', 9000)
 end, 'user')
 
---======================================================================
--- EXPORTS (for VAT or other resources)
---======================================================================
-
-exports('GetBusinessForCitizen', function(citizenid, region_name)
-    return getBusinessRow(citizenid, region_name)
+exports('GetBusinessForCitizen', function(citizenid, regionName)
+    return getBusinessRow(citizenid, regionName)
 end)
 
-exports('IsVATRegistered', function(citizenid, region_name)
-    local row = getBusinessRow(citizenid, region_name)
+exports('IsVATRegistered', function(citizenid, regionName)
+    local row = getBusinessRow(citizenid, regionName)
     return row and row.vat_registered == 1 or false
 end)
+
+exports('RegisterBusiness', function(data)
+    data = data or {}
+    if not data.citizenid or not data.region_name then
+        return nil
+    end
+
+    return RSGEcon.SetBusiness(data.business_id or data.citizenid, data)
+end)
+
+exports('RegisterBusinessPermit', registerBusinessPermit)
+exports('PlayerHasBusinessPermit', playerHasBusinessPermit)

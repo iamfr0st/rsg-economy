@@ -157,7 +157,7 @@ Config.ResidencyTax = {
     Categories = {
         sales    = true,
         property = true,
-        trade    = false,  -- usually trade tax is for selling, up to you
+        trade    = true,   -- seller-side taxes (butcher/trapper/animal sales)
     },
 
     -- Resident pays X% of the configured regional tax rate
@@ -167,3 +167,5 @@ Config.ResidencyTax = {
     -- Non-resident pays Y% of the configured regional tax rate (normally 100)
     NonResidentPercent = 100,
 }
+
+

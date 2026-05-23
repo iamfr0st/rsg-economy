@@ -1,36 +1,21 @@
---======================================================================
--- rsg-economy / server/sv_treasury.lua
--- Region treasury with exports & commands
---
---   Exports:
---     RecordTax(regionHash, amount, sellerCitizenId, context, baseRevenue)
---     GetTreasuryBalance(regionHash, cb(balance))
---     WithdrawFromTreasury(regionHash, amount, src, cb(ok, newBalance))
---     ResolveRegionHash(regionArg) -> hex string (e.g. "0x41332496")
---
---   Commands:
---     /treasury [region]
---     /withdraw [region] [amount]
---======================================================================
-
-local RSGCore      = exports['rsg-core']:GetCoreObject()
-local TBL_TREASURY = 'economy_treasury'
-local GOV_TABLE    = Config.TableName or 'governors'
-lib.locale()
+local RSGCore = exports['rsg-core']:GetCoreObject()
+local GOV_TABLE = Config.TableName or 'governors'
 
 local ALIAS_TO_HASH, HASH_TO_NAME = {}, {}
 
-local function titlecase(s) return (s:gsub("(%a)([%w_]*)", function(a,b) return a:upper()..b:lower() end)) end
-local function prettyFromStateKey(k) return titlecase(k:gsub("^STATE_", ""):gsub("_", " ")) end
-local function joaat(s) return GetHashKey(s) end
+local function titlecase(s)
+    return (s:gsub('(%a)([%w_]*)', function(a, b)
+        return a:upper() .. b:lower()
+    end))
+end
+
+local function prettyFromStateKey(k)
+    return titlecase(k:gsub('^STATE_', ''):gsub('_', ' '))
+end
 
 local function toHexHash(hash)
-    if type(ensureHexHash) == 'function' then
-        local h = ensureHexHash(hash)
-        if h then return h end
-    end
     if type(hash) == 'number' then
-        return string.format("0x%08X", hash)
+        return string.format('0x%08X', hash)
     end
     if type(hash) == 'string' then
         return hash
@@ -40,57 +25,48 @@ end
 
 local function buildRegionMapsFromConfig()
     ALIAS_TO_HASH, HASH_TO_NAME = {}, {}
-    if not Config or type(Config.StateDistricts) ~= "table" then
-        print("[rsg-economy] [treasury] Config.StateDistricts missing; region aliases unavailable.")
+    if not Config or type(Config.StateDistricts) ~= 'table' then
+        print('[rsg-economy] [treasury] Config.StateDistricts missing; region aliases unavailable.')
         return
     end
 
-    for stateKey, _ in pairs(Config.StateDistricts) do
-        if type(stateKey) == "string" then
-            local k = stateKey:upper()
-            if not k:find("^STATE_") then k = "STATE_" .. k end
-            local numericHash = joaat(k)
-            if numericHash ~= 0 then
-                local name    = prettyFromStateKey(k)
-                local hexHash = toHexHash(numericHash)
+    for stateKey in pairs(Config.StateDistricts) do
+        local k = stateKey:upper()
+        if not k:find('^STATE_') then
+            k = 'STATE_' .. k
+        end
 
-                if hexHash then
-                    HASH_TO_NAME[hexHash] = name
-
-                    local base = name:lower()
-                    ALIAS_TO_HASH[base]                 = hexHash
-                    ALIAS_TO_HASH[base:gsub("%s+","_")] = hexHash
-                    ALIAS_TO_HASH[base:gsub("%s+","")]  = hexHash
-                    ALIAS_TO_HASH[k:lower()]            = hexHash
-                end
-            end
+        local numericHash = GetHashKey(k)
+        if numericHash ~= 0 then
+            local name = prettyFromStateKey(k)
+            local hexHash = toHexHash(numericHash)
+            HASH_TO_NAME[hexHash] = name
+            ALIAS_TO_HASH[name:lower()] = hexHash
+            ALIAS_TO_HASH[name:gsub('%s+', '_'):lower()] = hexHash
+            ALIAS_TO_HASH[k:lower()] = hexHash
         end
     end
-
-    local n = 0
-    for _ in pairs(HASH_TO_NAME) do n = n + 1 end
-    print(("[rsg-economy] [treasury] Region maps ready (%d states)."):format(n))
 end
+
 CreateThread(buildRegionMapsFromConfig)
 
 local function notify(src, message, msgType)
-    TriggerClientEvent('ox_lib:notify', src, {
-        title       = 'Governor',
-        description = message,
-        type        = msgType or 'inform'
-    })
+    RSGEcon.Notify(src, 'Governor', message, msgType or 'inform', 6000)
 end
 
--- Normalize any region argument (alias, decimal, hex) to a HEX STRING "0xXXXXXXXX"
 local function normalizeRegion(arg)
-    if not arg then return nil end
-    local s = tostring(arg):gsub("^%s+",""):gsub("%s+$","")
-    if s == "" then return nil end
+    if not arg then
+        return nil
+    end
+
+    local s = tostring(arg):gsub('^%s+', ''):gsub('%s+$', '')
+    if s == '' then
+        return nil
+    end
 
     local lower = s:lower()
-
-    if lower:find("^0x") then
-        return toHexHash(lower)
+    if lower:find('^0x') then
+        return lower
     end
 
     local dec = tonumber(s)
@@ -98,11 +74,16 @@ local function normalizeRegion(arg)
         return toHexHash(dec)
     end
 
-    if ALIAS_TO_HASH[lower] then return ALIAS_TO_HASH[lower] end
+    if ALIAS_TO_HASH[lower] then
+        return ALIAS_TO_HASH[lower]
+    end
 
-    local key = lower:gsub("%s+","_")
-    if not key:find("^state_") then key = "state_" .. key end
-    local h = joaat(key:upper())
+    local key = lower:gsub('%s+', '_')
+    if not key:find('^state_') then
+        key = 'state_' .. key
+    end
+
+    local h = GetHashKey(key:upper())
     if h ~= 0 then
         return toHexHash(h)
     end
@@ -120,7 +101,7 @@ local function isOwner(src)
         return true
     end
 
-    local ids   = GetPlayerIdentifiers(src)
+    local ids = GetPlayerIdentifiers(src)
     local allow = {}
     for _, id in ipairs(Config.OwnerIdentifiers or {}) do
         allow[string.lower(id)] = true
@@ -141,7 +122,9 @@ end
 
 local function isGovernorOf(src, regionHash, cb)
     local regHex = normalizeRegion(regionHash)
-    if not regHex then return cb(false) end
+    if not regHex then
+        return cb(false)
+    end
 
     MySQL.Async.fetchScalar(
         ('SELECT identifier FROM `%s` WHERE region_hash = ? LIMIT 1'):format(GOV_TABLE),
@@ -154,63 +137,74 @@ local function isGovernorOf(src, regionHash, cb)
     )
 end
 
--- Treasury primitives
-
-local function ensureRow(regionHash, cb)
-    local regHex = normalizeRegion(regionHash)
-    if not regHex then
-        print(('[rsg-economy] [treasury] ensureRow: invalid regionHash=%s'):format(tostring(regionHash)))
-        if cb then cb(false) end
-        return
-    end
-
-    MySQL.Async.execute(
-        ('INSERT IGNORE INTO `%s` (region_hash, balance) VALUES (?, 0)'):format(TBL_TREASURY),
-        { regHex },
-        function() if cb then cb(true) end end
-    )
-end
-
-local function addToTreasury(regionHash, delta, cb)
-    local regHex = normalizeRegion(regionHash)
-    delta        = tonumber(delta or 0) or 0
-    if not regHex or delta == 0 then
-        if cb then cb(false) end
-        return
-    end
-
-    ensureRow(regHex, function()
-        MySQL.Async.execute(
-            ( [[UPDATE `%s` SET balance = balance + ? WHERE region_hash = ?]] ):format(TBL_TREASURY ),
-            { delta, regHex },
-            function(_) if cb then cb(true) end end
-        )
-    end)
-end
-
 local function getBalance(regionHash, cb)
     local regHex = normalizeRegion(regionHash)
-    if not regHex then return cb(0) end
+    if not regHex then
+        return cb(0)
+    end
 
-    MySQL.Async.fetchScalar(
-        ('SELECT balance FROM `%s` WHERE region_hash = ? LIMIT 1'):format(TBL_TREASURY),
-        { regHex },
-        function(bal)
-            cb(tonumber(bal or 0) or 0)
-        end
-    )
+    local regionName = RSGEcon.NormalizeName(regionNameFromHash(regHex))
+    cb(math.floor(tonumber(RSGEcon.GetRegionAccountBalance(regionName, 'treasury') or 0) or 0))
 end
-
--- Exports
 
 exports('RecordTax', function(regionHash, amount, sellerCitizenId, context, baseRevenue)
     local regHex = normalizeRegion(regionHash)
-    local amt    = tonumber(amount or 0) or 0
+    local amt = tonumber(amount or 0) or 0
+    if not regHex or amt <= 0 then
+        return false
+    end
 
-    if not regHex or amt <= 0 then return false end
-
-    addToTreasury(regHex, amt, nil)
+    local regionName = RSGEcon.NormalizeName(regionNameFromHash(regHex))
+    RSGEcon.AdjustRegionAccount(regionName, 'treasury', amt)
+    RSGEcon.RegisterTransaction({
+        region_name = regionName,
+        transaction_type = context or 'treasury_credit',
+        tax_category = 'treasury',
+        direction = 'credit',
+        gross = amt,
+        tax = 0,
+        net = amt,
+        reference = context,
+        counterparty_citizenid = sellerCitizenId,
+        metadata = { base_revenue = baseRevenue, region_hash = regHex },
+    })
     return true
+end)
+
+exports('CreditRegionTreasury', function(regionArg, amount, context, actorSource, metadata)
+    local regHex = normalizeRegion(regionArg)
+    local amt = tonumber(amount or 0) or 0
+    if not regHex or amt <= 0 then
+        return false, 'invalid_region_or_amount'
+    end
+
+    local regionName = RSGEcon.NormalizeName(regionNameFromHash(regHex))
+    if not regionName or regionName == '' or regionName == 'unknown' then
+        return false, 'invalid_region_name'
+    end
+
+    local ok, err = pcall(function()
+        RSGEcon.AdjustRegionAccount(regionName, 'treasury', amt)
+        RSGEcon.RegisterTransaction({
+            region_name = regionName,
+            transaction_type = context or 'treasury_credit',
+            tax_category = 'treasury',
+            direction = 'credit',
+            gross = amt,
+            tax = 0,
+            net = amt,
+            reference = context or 'Treasury credit',
+            actor_source = tonumber(actorSource or 0) or nil,
+            actor_citizenid = actorSource and RSGEcon.GetCitizenId(actorSource) or nil,
+            metadata = metadata,
+        })
+    end)
+
+    if not ok then
+        return false, tostring(err)
+    end
+
+    return true, regionName, regHex
 end)
 
 exports('GetTreasuryBalance', function(regionHash, cb)
@@ -219,21 +213,47 @@ end)
 
 exports('WithdrawFromTreasury', function(regionHash, amount, src, cb)
     local regHex = normalizeRegion(regionHash)
-    local amt    = math.floor(tonumber(amount or 0) or 0)
-    if not regHex or amt <= 0 then return cb(false, nil) end
+    local amt = math.floor(tonumber(amount or 0) or 0)
+    if not regHex or amt <= 0 then
+        return cb(false, nil)
+    end
 
     local function doWithdraw()
         getBalance(regHex, function(bal)
-            if bal < amt then return cb(false, bal) end
-            addToTreasury(regHex, -amt, function()
-                getBalance(regHex, function(newBal) cb(true, newBal) end)
+            if bal < amt then
+                return cb(false, bal)
+            end
+
+            local regionName = RSGEcon.NormalizeName(regionNameFromHash(regHex))
+            RSGEcon.AdjustRegionAccount(regionName, 'treasury', -amt)
+            RSGEcon.RegisterTransaction({
+                region_name = regionName,
+                transaction_type = 'treasury_withdrawal',
+                tax_category = 'treasury',
+                direction = 'debit',
+                gross = amt,
+                tax = 0,
+                net = amt,
+                actor_source = src,
+                actor_citizenid = RSGEcon.GetCitizenId(src),
+                reference = 'Treasury withdrawal',
+                metadata = { region_hash = regHex },
+            })
+
+            getBalance(regHex, function(newBal)
+                cb(true, newBal)
             end)
         end)
     end
 
-    if isOwner(src) then return doWithdraw() end
+    if isOwner(src) then
+        return doWithdraw()
+    end
+
     isGovernorOf(src, regHex, function(ok)
-        if not ok then return cb(false, nil) end
+        if not ok then
+            return cb(false, nil)
+        end
         doWithdraw()
     end)
 end)
@@ -246,32 +266,37 @@ RegisterNetEvent('rsg-economy:recordTax', function(regionHash, amount, sellerCit
     exports['rsg-economy']:RecordTax(regionHash, amount, sellerCitizenId, context, baseRevenue)
 end)
 
--- Commands
-
 RegisterCommand('treasury', function(src, args)
     local regHex = normalizeRegion(args[1])
-    if not regHex then return notify(src, locale('invalid_region_t') or 'Invalid region. Try /treasury new_hanover', 'error') end
+    if not regHex then
+        return notify(src, 'Invalid region. Try /treasury new_hanover', 'error')
+    end
+
     getBalance(regHex, function(bal)
-        notify(src, (locale('treasury_for') or 'Treasury for %s: $%d'):format(regionNameFromHash(regHex), bal), 'inform')
+        notify(src, ('Treasury for %s: $%d'):format(regionNameFromHash(regHex), bal), 'inform')
     end)
 end, false)
 
 RegisterCommand('withdraw', function(src, args)
     local regHex = normalizeRegion(args[1])
-    local amt    = tonumber(args[2] or 0) or 0
-    if amt <= 0 then return notify(src, locale('amount_must_be_positive') or 'Amount must be > 0', 'error') end
-    if not regHex then return notify(src, locale('invalid_region') or 'Invalid region.', 'error') end
+    local amt = tonumber(args[2] or 0) or 0
+    if amt <= 0 then
+        return notify(src, 'Amount must be > 0', 'error')
+    end
+    if not regHex then
+        return notify(src, 'Invalid region.', 'error')
+    end
 
     exports['rsg-economy']:WithdrawFromTreasury(regHex, amt, src, function(ok, newBal)
         if not ok then
             if newBal then
-                notify(src, (locale('insufficient_funds') or 'Insufficient funds. Current balance: $%d'):format(newBal), 'error')
+                notify(src, ('Insufficient funds. Current balance: $%d'):format(newBal), 'error')
             else
-                notify(src, locale('not_allowed_withdraw') or 'Only the governor of this region or an admin can withdraw.', 'error')
+                notify(src, 'Only the governor of this region or an admin can withdraw.', 'error')
             end
             return
         end
-        notify(src, (locale('withdrew_from_treasury') or 'Withdrew $%d from %s. New balance: $%d')
-            :format(amt, regionNameFromHash(regHex), newBal or 0), 'success')
+
+        notify(src, ('Withdrew $%d from %s. New balance: $%d'):format(amt, regionNameFromHash(regHex), newBal or 0), 'success')
     end)
 end, false)

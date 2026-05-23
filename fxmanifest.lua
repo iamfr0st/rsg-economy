@@ -5,21 +5,15 @@ rdr3_warning 'I acknowledge that this is a prerelease build of RedM, and I am aw
 name 'rsg-economy'
 author 'fr0st'
 description 'Regional taxes, treasury, VAT & revenue for RedM'
-version '1.5.0'
 
 lua54 'yes'
 
 shared_scripts {
     '@ox_lib/init.lua',
     'config.lua',
-
-    -- Authoritative district→state resolver (exports getState/debugDump)
+    'shared/sh_economy_core.lua',
     'shared/sh_state_region_helper.lua',
-
-    -- OPTIONAL:
-    -- If you want the shared ApplyAndRecordTax() export to exist (shared-side),
-    -- uncomment this. If you only use server exports, leave it off.
-    -- 'shared/sh_tax_helper.lua',
+    'shared/sh_region_helper.lua',
 }
 
 client_scripts {
@@ -32,21 +26,22 @@ client_scripts {
 
 server_scripts {
     '@oxmysql/lib/MySQL.lua',
-
+    'server/sv_schema.lua',
+    'server/sv_core.lua',
+    'server/sv_commerce.lua',
     'server/_auth.lua',
     'server/sv_tax.lua',
     'server/sv_treasury.lua',
     'server/sv_revenue.lua',
     'server/sv_vat.lua',
-
-    -- Canonical server-side export for ApplyAndRecordTax()
+    'server/sv_business.lua',
     'server/sv_tax_helper.lua',
-
     'server/sv_residency.lua',
 }
 
-files{
-    'locales/*.json',
+server_exports {
+    'GetTransactionQuote',
+    'FinalizeTransaction',
 }
 
 dependencies {

@@ -1,20 +1,9 @@
--- _auth.lua
+local RSGCore = exports['rsg-core']:GetCoreObject()
 
---======================================================================
--- rsg-economy / server/_auth.lua
--- Region authorization + region alias helpers
---
--- Exports:
---   CanActOnRegion(src, targetRegion, perm)
---   GetPlayerRegionAlias(src) -> "new_hanover", etc.
---======================================================================
-
-local RSGCore   = exports['rsg-core']:GetCoreObject()
-local GOV_TABLE = Config.TableName or 'governors'
-
--- Basic admin override:
 local function isAdminOverride(src, perm)
-    if src == 0 then return true end
+    if src == 0 then
+        return true
+    end
 
     if perm and IsPlayerAceAllowed(src, perm) then
         return true
@@ -27,55 +16,49 @@ local function isAdminOverride(src, perm)
     return IsPlayerAceAllowed(src, 'group.admin')
 end
 
--- Try to use rsg-governor as source-of-truth for governor status
-local function isRegionGovernorSourceOfTruth(src, region_name)
-    region_name = string.lower(region_name or 'unknown')
+local function isRegionGovernorSourceOfTruth(src, regionName)
+    regionName = RSGEcon.NormalizeName(regionName)
 
     local ok, res = pcall(function()
         if exports['rsg-governor'] and exports['rsg-governor'].IsRegionGovernor then
-            return exports['rsg-governor']:IsRegionGovernor(src, region_name)
+            return exports['rsg-governor']:IsRegionGovernor(src, regionName)
         end
     end)
     if ok and res ~= nil then
         return res == true
     end
 
-    -- Optional ACE fallback per region:
-    if IsPlayerAceAllowed(src, ('role.governor.%s'):format(region_name)) then
+    if IsPlayerAceAllowed(src, ('role.governor.%s'):format(regionName)) then
         return true
     end
 
     return false
 end
 
--- Public guard: call this before changing taxes, registering businesses, VAT, etc.
 local function CanActOnRegion(src, targetRegion, perm)
-    if not targetRegion or targetRegion == '' then return false end
-    targetRegion = string.lower(targetRegion)
-    if isAdminOverride(src, perm) then return true end
-    return isRegionGovernorSourceOfTruth(src, targetRegion)
-end
-exports('CanActOnRegion', CanActOnRegion)
-
--- Region alias helper for VAT, HUD, etc.
--- HARDENED: governor callback might not exist in your current stack.
-local function GetPlayerRegionAlias(src)
-    -- 1) Preferred: rsg-governor callback (source of truth)
-    local ok, hash, alias = pcall(function()
-        return lib.callback.await('rsg-governor:getRegionHash', src)
-    end)
-    if ok and alias and alias ~= '' then
-        return string.lower(alias)
+    if not targetRegion or targetRegion == '' then
+        return false
     end
 
-    -- 2) Fallback: if you have an economy-owned region callback
-    ok, hash, alias = pcall(function()
-        return lib.callback.await('rsg-economy:getRegionHash', src)
-    end)
-    if ok and alias and alias ~= '' then
-        return string.lower(alias)
+    targetRegion = RSGEcon.NormalizeName(targetRegion)
+    if isAdminOverride(src, perm) then
+        return true
+    end
+
+    return isRegionGovernorSourceOfTruth(src, targetRegion)
+end
+
+local function GetPlayerRegionAlias(src)
+    local region = RSGEcon.GetPlayerRegion(src)
+    if region and region.alias and region.alias ~= '' then
+        return region.alias
     end
 
     return nil
 end
+
+exports('CanActOnRegion', CanActOnRegion)
 exports('GetPlayerRegionAlias', GetPlayerRegionAlias)
+exports('GetPlayerRegionContext', function(src)
+    return RSGEcon.GetPlayerRegion(src)
+end)
